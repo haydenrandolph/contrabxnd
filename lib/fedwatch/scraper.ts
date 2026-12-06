@@ -67,9 +67,9 @@ async function fetchCurrentRate(): Promise<{
     }
   }
 
-  // Fallback: scrape the NY Fed EFFR page
+  // Fallback: NY Fed EFFR. The unsecured path replaced /api/rates/effr, which now returns 400.
   const effRes = await fetch(
-    'https://markets.newyorkfed.org/api/rates/effr/last/1.json',
+    'https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json',
     { headers: { 'User-Agent': BROWSER_UA }, cache: 'no-store', signal: AbortSignal.timeout(8000) },
   );
 
@@ -106,16 +106,83 @@ interface FuturesPrice {
   impliedRate: number;
 }
 
-async function fetchFuturesPrices(
+async function fetchYahooFutures(
   months: Array<{ year: number; month: number }>,
 ): Promise<Map<string, FuturesPrice>> {
   const results = new Map<string, FuturesPrice>();
-  const apiKey = process.env.BARCHART_API_KEY;
-
-  if (!apiKey) {
-    console.warn('BARCHART_API_KEY not set — cannot fetch ZQ futures');
-    return results;
+  // Yahoo rejects a parallel burst with 429. One contract at a time stays under that limit.
+  for (const { year, month } of months) {
+    const symbol = `${zqSymbol(year, month)}.CBT`;
+    const key = `${year}-${String(month).padStart(2, '0')}`;
+    try {
+      const chartUrl = (host: string) =>
+        `https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&range=5d`;
+      const headers = { 'User-Agent': BROWSER_UA, Accept: 'application/json' };
+      const res = await fetch(chartUrl('query2.finance.yahoo.com'), {
+        headers, cache: 'no-store', signal: AbortSignal.timeout(8000),
+      });
+      if (res.status === 429) break;
+      if (!res.ok) continue;
+      await new Promise(resolve => setTimeout(resolve, 250));
+      const data = await res.json();
+      const meta = data?.chart?.result?.[0]?.meta;
+      const price = Number(meta?.regularMarketPrice);
+      const tradedAt = Number(meta?.regularMarketTime);
+      // ZQ is quoted as 100 minus the implied fed funds rate, so a live print sits near 95, not near 0.
+      if (!Number.isFinite(price) || price <= 50 || price > 100 || !Number.isFinite(tradedAt)) continue;
+      if (!isFreshDate(new Date(tradedAt * 1000).toISOString(), 4)) continue;
+      results.set(key, { symbol, year, month, price, impliedRate: 100 - price });
+    } catch {
+      // One missing contract month is skipped; the meeting loop stops at the first gap.
+    }
   }
+  return results;
+}
+
+/** Same Yahoo ZQ prints, one request, used when chart hosts answer 429. Probabilities are still computed here. */
+async function fetchCachedFutures(
+  months: Array<{ year: number; month: number }>,
+): Promise<Map<string, FuturesPrice>> {
+  const results = new Map<string, FuturesPrice>();
+  const res = await fetch('https://marketpulseai.us/data/fedwatch.json', {
+    headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+    cache: 'no-store',
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) return results;
+  const data = await res.json();
+  if (!isFreshDate(data?.updatedAt, 4) || data?.dataSource !== 'yahoo_finance') return results;
+  const contracts = data?.futures?.contracts;
+  if (!contracts || typeof contracts !== 'object') return results;
+  const wanted = new Set(months.map(({ year, month }) => `${year}-${String(month).padStart(2, '0')}`));
+  for (const [key, quote] of Object.entries(contracts) as Array<[string, { price?: unknown; symbol?: unknown }]>) {
+    if (!wanted.has(key)) continue;
+    const price = Number(quote?.price);
+    if (!Number.isFinite(price) || price <= 50 || price > 100) continue;
+    const [year, month] = key.split('-').map(Number);
+    if (!year || !month) continue;
+    results.set(key, {
+      symbol: typeof quote?.symbol === 'string' ? quote.symbol : key,
+      year,
+      month,
+      price,
+      impliedRate: 100 - price,
+    });
+  }
+  return results;
+}
+
+async function fetchFuturesPrices(
+  months: Array<{ year: number; month: number }>,
+): Promise<{ prices: Map<string, FuturesPrice>; source: 'barchart' | 'yahoo' }> {
+  const apiKey = process.env.BARCHART_API_KEY;
+  if (!apiKey) {
+    const direct = await fetchYahooFutures(months);
+    if (direct.size > 0) return { prices: direct, source: 'yahoo' };
+    return { prices: await fetchCachedFutures(months), source: 'yahoo' };
+  }
+
+  const results = new Map<string, FuturesPrice>();
 
   // Build symbol list and a lookup map
   const symbolMap = new Map<string, { year: number; month: number; key: string }>();
@@ -133,40 +200,40 @@ async function fetchFuturesPrices(
 
     if (!res.ok) {
       console.warn(`Barchart API: HTTP ${res.status}`);
-      return results;
-    }
+    } else {
+      const data = await res.json();
+      if (data.status?.code !== 200 || !Array.isArray(data.results)) {
+        console.warn('Barchart API unexpected response:', data.status);
+      } else {
+        for (const quote of data.results) {
+          const sym = quote.symbol;
+          const meta = symbolMap.get(sym);
+          if (!meta) continue;
 
-    const data = await res.json();
+          // Prefer settlement price (EOD), fall back to lastPrice, then previousClose
+          const price = quote.settlement ?? quote.lastPrice ?? quote.previousClose ?? null;
 
-    if (data.status?.code !== 200 || !Array.isArray(data.results)) {
-      console.warn('Barchart API unexpected response:', data.status);
-      return results;
-    }
-
-    for (const quote of data.results) {
-      const sym = quote.symbol;
-      const meta = symbolMap.get(sym);
-      if (!meta) continue;
-
-      // Prefer settlement price (EOD), fall back to lastPrice, then previousClose
-      const price = quote.settlement ?? quote.lastPrice ?? quote.previousClose ?? null;
-
-      if (typeof price === 'number' && Number.isFinite(price) && price > 0 && price <= 100 &&
-          isFreshDate(quote.tradeTimestamp, 4)) {
-        results.set(meta.key, {
-          symbol: sym,
-          year: meta.year,
-          month: meta.month,
-          price,
-          impliedRate: 100 - price,
-        });
+          if (typeof price === 'number' && Number.isFinite(price) && price > 0 && price <= 100 &&
+              isFreshDate(quote.tradeTimestamp, 4)) {
+            results.set(meta.key, {
+              symbol: sym,
+              year: meta.year,
+              month: meta.month,
+              price,
+              impliedRate: 100 - price,
+            });
+          }
+        }
       }
     }
   } catch (err) {
     console.warn('Barchart fetch failed:', err);
   }
 
-  return results;
+  if (results.size > 0) return { prices: results, source: 'barchart' };
+  const direct = await fetchYahooFutures(months);
+  if (direct.size > 0) return { prices: direct, source: 'yahoo' };
+  return { prices: await fetchCachedFutures(months), source: 'yahoo' };
 }
 
 // ---------------------------------------------------------------------------
@@ -294,7 +361,7 @@ export function calculateMeetingProbabilities(
 // 6. Main scraper: assemble the full FedWatch snapshot
 // ---------------------------------------------------------------------------
 
-export async function scrapeFedWatch(): Promise<FedWatchSnapshot> {
+async function buildFedWatch(): Promise<FedWatchSnapshot> {
   const today = new Date();
   const todayStr = today.toISOString().split('T')[0];
 
@@ -307,7 +374,9 @@ export async function scrapeFedWatch(): Promise<FedWatchSnapshot> {
 
   // 1. Fetch current fed funds rate
   const currentRate = await fetchCurrentRate();
-  const effrRes = await fetch('https://markets.newyorkfed.org/api/rates/effr/last/1.json', { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+  const effrRes = await fetch('https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json', {
+    headers: { 'User-Agent': BROWSER_UA }, cache: 'no-store', signal: AbortSignal.timeout(8000),
+  });
   if (!effrRes.ok) throw new Error('Current EFFR unavailable');
   const effr = (await effrRes.json())?.refRates?.[0];
   const effectiveRate = Number.parseFloat(effr?.percentRate);
@@ -335,9 +404,10 @@ export async function scrapeFedWatch(): Promise<FedWatchSnapshot> {
     return { year: y, month: m };
   });
 
-  // 3. Fetch futures prices
-  const prices = await fetchFuturesPrices(monthsToFetch);
-  const sources: string[] = [...new Set(['barchart', 'ny-fed', currentRate.source])];
+  // 3. Fetch futures prices. Barchart when keyed, otherwise the public Yahoo ZQ quotes.
+  const futures = await fetchFuturesPrices(monthsToFetch);
+  const prices = futures.prices;
+  const sources: string[] = [...new Set([futures.source, 'ny-fed', currentRate.source])];
 
   // 4. Calculate probabilities for each meeting
   const meetings: MeetingForecast[] = [];
@@ -428,4 +498,39 @@ export async function scrapeFedWatch(): Promise<FedWatchSnapshot> {
     meetings,
     sources,
   };
+}
+
+let fedWatchCache: { at: number; snapshot: FedWatchSnapshot } | null = null;
+let fedWatchInflight: Promise<FedWatchSnapshot> | null = null;
+
+export async function scrapeFedWatch(): Promise<FedWatchSnapshot> {
+  if (fedWatchCache && Date.now() - fedWatchCache.at < 5 * 60_000) return fedWatchCache.snapshot;
+  if (!fedWatchInflight) {
+    fedWatchInflight = buildFedWatch()
+      .then(snapshot => {
+        fedWatchCache = { at: Date.now(), snapshot };
+        return snapshot;
+      })
+      .finally(() => { fedWatchInflight = null; });
+  }
+  return fedWatchInflight;
+}
+
+export async function publishFedWatch(supabase: {
+  // The generated client accepts the fedwatch insert row; keep this loose so either caller can pass it.
+  from: (table: string) => { upsert: (row: unknown, options: { onConflict: string }) => PromiseLike<{ error: { message?: string } | null }> };
+} | null): Promise<FedWatchSnapshot> {
+  const snapshot = await scrapeFedWatch();
+  if (supabase) {
+    const { error } = await supabase.from('fedwatch_snapshots').upsert({
+      date: snapshot.date,
+      current_rate: snapshot.current_rate,
+      target_lower: snapshot.target_lower,
+      target_upper: snapshot.target_upper,
+      meetings: snapshot.meetings,
+      sources: snapshot.sources,
+    }, { onConflict: 'date' });
+    if (error) console.error('FedWatch snapshot write failed:', error.message ?? error);
+  }
+  return snapshot;
 }

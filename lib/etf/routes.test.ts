@@ -139,6 +139,7 @@ test('signal rechecks source freshness instead of reusing a previously sufficien
   const { GET } = load('app/api/signal/route.ts') as { GET: () => Promise<Response> };
   const fresh = await (await GET()).json();
   assert.equal(typeof fresh.score, 'number', JSON.stringify(fresh));
+  assert.ok(fresh.label === 'BUY' || fresh.label === 'HOLD' || fresh.label === 'SELL');
   assert.ok(fresh.components.mvrv);
   assert.ok(Math.abs(fresh.coverage - 0.52) < 1e-10);
   now += 3 * 60_000;

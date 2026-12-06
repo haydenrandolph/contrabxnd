@@ -8,29 +8,22 @@ import { currentBullishMarkets } from '@/lib/polymarket/math';
 import { liquidityInputsFresh } from '@/lib/liquidity/math';
 import { validMeetingForecast } from '@/lib/fedwatch/math';
 import { FOMC_DATES } from '@/lib/fedwatch/calendar';
+import { publishFedWatch } from '@/lib/fedwatch/scraper';
 
 export const dynamic = 'force-dynamic';
 
-/* ---------------------------------------------------------------------------
- * Scoring helpers
- * -------------------------------------------------------------------------*/
-
-/** Clamp a value between -100 and +100 */
 function clamp(v: number): number {
   return Math.max(-100, Math.min(100, Math.round(v)));
 }
 
-/** Map a value linearly from [inLow, inHigh] to [outLow, outHigh] */
 function linearMap(val: number, inLow: number, inHigh: number, outLow: number, outHigh: number): number {
   return outLow + ((val - inLow) / (inHigh - inLow)) * (outHigh - outLow);
 }
 
-function scoreLabel(score: number): string {
-  if (score > 50) return 'BULLISH';
-  if (score >= 20) return 'LEAN BULL';
-  if (score >= -20) return 'NEUTRAL';
-  if (score >= -50) return 'LEAN BEAR';
-  return 'BEARISH';
+export function scoreAction(score: number): 'BUY' | 'HOLD' | 'SELL' {
+  if (score >= 20) return 'BUY';
+  if (score <= -20) return 'SELL';
+  return 'HOLD';
 }
 
 function formatMillions(v: number): string {
@@ -65,7 +58,6 @@ export async function GET() {
   }
 
   try {
-    // Fetch all data sources in parallel
     const [etfResult, liquidityResult, fedwatchResult, fearGreedResult, slrResult, polymarketResult, hashRibbonResult, onchainResult] =
       await Promise.allSettled([
         fetchEtfData(supabase),
@@ -78,7 +70,6 @@ export async function GET() {
         fetchOnchainData(supabase),
       ]);
 
-    // Build components map with their default weights
     const components: Record<string, ComponentResult> = {};
     let totalActiveWeight = 0;
 
@@ -102,17 +93,14 @@ export async function GET() {
     tryAdd('hash_ribbon', 0.05, hashRibbonResult);
     tryAdd('mvrv', 0.10, onchainResult);
 
-    // TGA is derived from the liquidity result
     if (liquidityResult.status === 'fulfilled' && liquidityResult.value != null) {
-      const tgaComponent = deriveTgaComponent(supabase);
-      const tgaResult = await tgaComponent;
+      const tgaResult = await deriveTgaComponent(supabase);
       if (tgaResult) {
         components['tga'] = { ...tgaResult, weight: 0.05 };
         totalActiveWeight += 0.05;
       }
     }
 
-    // Require at least three components and half of the configured weight.
     if (Object.keys(components).length < 3 || totalActiveWeight < 1.25 * 0.5) {
       return NextResponse.json({
         score: null,
@@ -123,26 +111,21 @@ export async function GET() {
       });
     }
 
-    // Redistribute weights proportionally and compute weighted score
     let weightedSum = 0;
     for (const comp of Object.values(components)) {
       const adjustedWeight = comp.weight / totalActiveWeight;
-      comp.weight = Math.round(adjustedWeight * 100) / 100; // round for display
+      comp.weight = Math.round(adjustedWeight * 100) / 100;
       weightedSum += comp.score * adjustedWeight;
     }
 
     const score = clamp(weightedSum);
-    const label = scoreLabel(score);
-
-    const result = {
+    return NextResponse.json({
       score,
-      label,
+      label: scoreAction(score),
       components,
       coverage: totalActiveWeight / 1.25,
       timestamp: new Date().toISOString(),
-    };
-
-    return NextResponse.json(result);
+    });
   } catch (err) {
     console.error('Signal API error:', err);
     return NextResponse.json(
@@ -199,8 +182,8 @@ async function fetchEtfData(supabase: any): Promise<ComponentResult | null> {
     }
   }
 
-  // Scale: +500M = +100, -500M = -100
-  if (pairs < 2 || pairs !== tickers.length) return null;
+  // One complete fund is enough. A partial book (some tickers missing a pair) is not.
+  if (pairs < 1 || pairs !== tickers.length) return null;
   const score = scoreEtfFlow(netFlow);
   const sign = netFlow >= 0 ? '+' : '';
   const detail = `${sign}${formatMillions(netFlow / 1_000_000)} net flow (${pairs} tracked funds)`;
@@ -256,10 +239,12 @@ async function fetchFedwatchData(supabase: any): Promise<ComponentResult | null>
     .limit(1)
     .single();
 
-  if (!row || !row.meetings || !isFreshDate(row.date, 4)) return null;
-
-  const meetings = row.meetings as MeetingForecast[];
-  if (meetings.length === 0) return null;
+  let meetings = (row?.meetings ?? null) as MeetingForecast[] | null;
+  if (!meetings?.length || !isFreshDate(row?.date, 4)) {
+    const snapshot = await publishFedWatch(supabase).catch(() => null);
+    meetings = snapshot?.meetings ?? null;
+  }
+  if (!meetings?.length) return null;
 
   const first = meetings.filter(m => m.meeting_date > new Date().toISOString().slice(0, 10))
     .sort((a, b) => a.meeting_date.localeCompare(b.meeting_date))[0];
@@ -271,9 +256,10 @@ async function fetchFedwatchData(supabase: any): Promise<ComponentResult | null>
   // Scale: cut_prob 1.0 = +100, 0.0 = -100, 0.5 = 0
   const score = clamp(linearMap(cutProb, 0, 1, -100, 100));
   const pctStr = (cutProb * 100).toFixed(0);
-  const dateLabel = first.meeting_date
-    ? new Date(first.meeting_date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
-    : 'next';
+  const [year, month, day] = first.meeting_date.split('-').map(Number);
+  const dateLabel = new Date(Date.UTC(year, month - 1, day)).toLocaleDateString('en-US', {
+    month: 'short', day: 'numeric', timeZone: 'UTC',
+  });
   const detail = `${pctStr}% cut prob ${dateLabel}`;
 
   return { score, weight: 0, detail };

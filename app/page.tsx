@@ -281,7 +281,7 @@ export default function TerminalPage() {
       ];
       const [sig, fed, liq, slr, poly, brief, hash, onchain] = await Promise.all(fetches);
       if (signal.aborted) return;
-      if (sig && sig.score !== undefined) setSignalData(prev => unchanged(prev, sig));
+      if (sig && typeof sig.score === 'number') setSignalData(prev => unchanged(prev, sig));
       if (fed) setFedwatchData(prev => unchanged(prev, fed));
       if (liq) setLiquidityData(prev => unchanged(prev, liq));
       if (slr) setSlrData(prev => unchanged(prev, slr));
@@ -436,12 +436,10 @@ export default function TerminalPage() {
     return `$${millions.toFixed(0)}M`;
   };
 
-  const scoreLabel = (score: number): string => {
-    if (score >= 50) return 'BULLISH';
-    if (score >= 15) return 'LEAN BULL';
-    if (score > -15) return 'NEUTRAL';
-    if (score > -50) return 'LEAN BEAR';
-    return 'BEARISH';
+  const scoreLabel = (score: number): 'BUY' | 'HOLD' | 'SELL' => {
+    if (score >= 20) return 'BUY';
+    if (score <= -20) return 'SELL';
+    return 'HOLD';
   };
 
   const scoreBarWidth = (score: number): number => ((score + 100) / 200) * 100;
@@ -784,12 +782,16 @@ export default function TerminalPage() {
         }
 
         .score-signal-label {
-          font-size: 10px;
-          letter-spacing: 0.08em;
+          font-size: 13px;
+          font-weight: 700;
+          letter-spacing: 0.14em;
           text-transform: uppercase;
-          color: var(--cb-text-muted);
           text-align: right;
         }
+
+        .score-buy { color: var(--cb-positive); }
+        .score-sell { color: var(--cb-negative); }
+        .score-hold { color: var(--cb-text-muted); }
 
         .score-calibrating {
           font-size: 11px;
@@ -1453,7 +1455,7 @@ export default function TerminalPage() {
               <div className="sidebar-section">
                 <div className="score-section">
                   <div className="score-header">
-                    <span className="score-label-title tip-wrap">Contrabxnd Score<span className="tip-icon">?</span><span className="tip-bubble">Composite signal combining macro liquidity, ETF flows, on-chain network data, and sentiment into a single directional reading. Positive = bullish bias, negative = bearish.</span></span>
+                    <span className="score-label-title tip-wrap">Contrabxnd Score<span className="tip-icon">?</span><span className="tip-bubble">One call from the composite. BUY at +20 or higher, SELL at -20 or lower, HOLD in between.</span></span>
                     {signalData ? (
                       <span className="score-number">{signalData.score > 0 ? '+' : ''}{signalData.score}</span>
                     ) : null}
@@ -1463,7 +1465,7 @@ export default function TerminalPage() {
                       <div className="score-bar">
                         <div className="score-bar-fill" style={{ width: `${scoreBarWidth(signalData.score)}%` }} />
                       </div>
-                      <div className="score-signal-label">{signalData.label || scoreLabel(signalData.score)}</div>
+                      <div className={`score-signal-label score-${(signalData.label || scoreLabel(signalData.score)).toLowerCase()}`}>{signalData.label || scoreLabel(signalData.score)}</div>
                     </>
                   ) : (
                     <span className="score-calibrating">CALIBRATING...</span>
@@ -1556,13 +1558,20 @@ export default function TerminalPage() {
                       <span className="macro-label tip-wrap">FedWatch<span className="tip-icon">?</span><span className="tip-bubble">Market-implied probability of a Fed interest rate cut at the next FOMC meeting, derived from futures pricing. Higher cut probability is generally bullish for risk assets.</span></span>
                       <div className="macro-value-group">
                         <span className="macro-value">
-                          {fedwatchData?.next_meeting?.cut != null
-                            ? `${Math.round(fedwatchData.next_meeting.cut)}% CUT`
-                            : '—'}
+                          {fedwatchData?.next_meeting ? (() => {
+                            const meeting = fedwatchData.next_meeting;
+                            const asPct = (value: number) => value <= 1 ? value * 100 : value;
+                            const call = ([
+                              ['HIKE', asPct(meeting.hike)],
+                              ['CUT', asPct(meeting.cut)],
+                              ['HOLD', asPct(meeting.hold)],
+                            ] as Array<[string, number]>).sort((a, b) => b[1] - a[1])[0];
+                            return `${Math.round(call[1])}% ${call[0]}`;
+                          })() : '—'}
                         </span>
                         {fedwatchData?.next_meeting?.date && (
                           <span className="macro-detail">
-                            {new Date(fedwatchData.next_meeting.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}
+                            {new Date(`${fedwatchData.next_meeting.date}T12:00:00Z`).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })}
                           </span>
                         )}
                       </div>

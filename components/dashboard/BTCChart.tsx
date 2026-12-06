@@ -4,6 +4,7 @@ import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import { candleBucket } from '@/lib/chart/candles';
 import type { IChartApi, ISeriesApi, UTCTimestamp } from 'lightweight-charts';
 import type { ChartInterval, OHLCCandle } from '@/lib/chart/candles';
+import ProjectionChart from './ProjectionChart';
 
 const INTERVALS: { id: ChartInterval; label: string }[] = [
   { id: '1m', label: '1M' },
@@ -28,6 +29,7 @@ export default function BTCChart({ isLightMode, onPriceTick }: BTCChartProps) {
   const currentCandleRef = useRef<OHLCCandle | null>(null);
   const intervalRef = useRef<ChartInterval>('1d');
   const [interval, setInterval] = useState<ChartInterval>('1d');
+  const [showPath, setShowPath] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [chartReady, setChartReady] = useState(false);
 
@@ -379,18 +381,28 @@ export default function BTCChart({ isLightMode, onPriceTick }: BTCChartProps) {
           {INTERVALS.map(i => (
             <button
               key={i.id}
-              className={`interval-btn ${interval === i.id ? 'active' : ''}`}
-              aria-pressed={interval === i.id}
+              className={`interval-btn ${!showPath && interval === i.id ? 'active' : ''}`}
+              aria-pressed={!showPath && interval === i.id}
               aria-label={`${i.label} candle interval`}
-              onClick={() => setInterval(i.id)}
+              onClick={() => { setShowPath(false); setInterval(i.id); }}
             >
               {i.label}
             </button>
           ))}
+          <button
+            className={`interval-btn ${showPath ? 'active' : ''}`}
+            aria-pressed={showPath}
+            aria-label="Ninety day price path"
+            title="90-day path from the daily log trend and realized volatility, with RSI 30/70 price bands. A model, not a target."
+            onClick={() => setShowPath(true)}
+          >
+            Path
+          </button>
         </div>
-        <div className="chart-canvas-area" ref={containerRef}>
+        <div className="chart-canvas-area" ref={containerRef} style={showPath ? { display: 'none' } : undefined}>
           {isLoading && <div className="chart-loading">Loading...</div>}
         </div>
+        {showPath && <ProjectionChart isLightMode={isLightMode} />}
       </div>
     </>
   );

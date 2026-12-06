@@ -4,6 +4,7 @@ import type { MeetingForecast } from '@/lib/fedwatch/types';
 import { isFreshDate } from '@/lib/etf/math';
 import { validMeetingForecast } from '@/lib/fedwatch/math';
 import { FOMC_DATES } from '@/lib/fedwatch/calendar';
+import { publishFedWatch } from '@/lib/fedwatch/scraper';
 
 export const dynamic = 'force-dynamic';
 
@@ -37,12 +38,18 @@ export async function GET() {
       .limit(1)
       .single();
 
-    if (error || !row || !isFreshDate(row.date, 4)) {
-      return NextResponse.json(UNAVAILABLE);
+    let fresh = !error && row && isFreshDate(row.date, 4) ? row : null;
+    if (!fresh) {
+      const snapshot = await publishFedWatch(supabase).catch((err) => {
+        console.error('FedWatch scrape failed:', err);
+        return null;
+      });
+      fresh = snapshot;
     }
+    if (!fresh) return NextResponse.json(UNAVAILABLE);
 
     const today = new Date().toISOString().slice(0, 10);
-    const meetings = ((row.meetings ?? []) as MeetingForecast[])
+    const meetings = ((fresh.meetings ?? []) as MeetingForecast[])
       .filter(m => m.meeting_date > today && validMeetingForecast(m)).sort((a, b) => a.meeting_date.localeCompare(b.meeting_date));
     const first = meetings[0] ?? null;
 
@@ -56,10 +63,10 @@ export async function GET() {
       : null;
 
     const result = {
-      date: row.date,
-      current_rate: row.current_rate,
-      target_lower: row.target_lower,
-      target_upper: row.target_upper,
+      date: fresh.date,
+      current_rate: fresh.current_rate,
+      target_lower: fresh.target_lower,
+      target_upper: fresh.target_upper,
       meetings,
       next_meeting,
     };
