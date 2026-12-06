@@ -35,8 +35,11 @@ The operator allowlist remains empty, intentionally denying private operator too
 ## Local Verification
 
 Use Node 24 and `npm ci`. The targeted minimatch override upgrades the ESLint
-parser's transitive dependency to remediate GHSA-g3hv-75wg-m249; it is not an audit
-suppression. Keep it reviewed when updating typescript-eslint.
+parser's transitive dependency to remediate GHSA-g3hv-75wg-m249. It is pinned to
+^11.0.8 because 11.0.5 through 11.0.7 fall inside the later minimatch advisories.
+cross-spawn is held on ^7.1.2 and ws on ^8.23.1 for the same reason. These are
+version pins, not audit suppressions. Keep them reviewed when updating
+typescript-eslint, ESLint, or Supabase.
 
 ```bash
 npm run check
