@@ -16,6 +16,7 @@ import { umbrelBridgeConfigured, umbrelBridgeFetch } from '../node/umbrel-bridge
  *
  * Env:
  *   UMBREL_BRIDGE_*    shared production Umbrel transport
+ *   UMBREL_LIGHTNING_ENABLED   true after confirming the wallet and its credential
  *   LND_REST_URL       legacy/direct LND REST endpoint (no trailing path)
  *   LND_MACAROON_HEX   hex-encoded read+invoice macaroon
  */
@@ -24,8 +25,12 @@ const LND_URL = process.env.LND_REST_URL?.replace(/\/+$/, '');
 const MACAROON = process.env.LND_MACAROON_HEX;
 const TIMEOUT_MS = 8000;
 
+function umbrelLightningEnabled(): boolean {
+  return process.env.UMBREL_LIGHTNING_ENABLED === 'true' && umbrelBridgeConfigured();
+}
+
 export function lndConfigured(): boolean {
-  return Boolean((umbrelBridgeConfigured() || LND_URL) && MACAROON);
+  return Boolean((umbrelLightningEnabled() || LND_URL) && MACAROON);
 }
 
 class LndError extends Error {}
@@ -33,7 +38,7 @@ class LndError extends Error {}
 async function lndFetch<T>(path: string, init?: RequestInit): Promise<T> {
   if (!lndConfigured() || !MACAROON) throw new LndError('Lightning node not configured');
   const signal = AbortSignal.timeout(TIMEOUT_MS);
-  const res = umbrelBridgeConfigured()
+  const res = umbrelLightningEnabled()
     ? await umbrelBridgeFetch({
       service: 'lightning', path, method: init?.method === 'POST' ? 'POST' : 'GET',
       ...(typeof init?.body === 'string' ? { body: init.body } : {}),

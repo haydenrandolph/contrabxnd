@@ -107,7 +107,7 @@ test('Stale private blocks keep Mempool reads on the public fallback until Umbre
 test('Lightning sends the invoice only through the bridge, never through a fallback', async () => {
   let calls = 0;
   const client = load('lib/lightning/client.ts', {
-    env: bridgeEnv,
+    env: { ...bridgeEnv, UMBREL_LIGHTNING_ENABLED: 'true' },
     dependencies: mockBridge(request => {
       calls++;
       assert.deepEqual(request, {
@@ -119,6 +119,19 @@ test('Lightning sends the invoice only through the bridge, never through a fallb
   });
   await assert.rejects(client.createInvoice(7, 'test'), /502/);
   assert.equal(calls, 1);
+});
+
+test('Mempool bridge configuration does not implicitly change the Lightning wallet', async () => {
+  const client = load('lib/lightning/client.ts', {
+    env: bridgeEnv,
+    dependencies: mockBridge(() => assert.fail('Lightning bridge is not enabled')),
+    fetchFn: async (url, init) => {
+      assert.equal(url, 'https://retired-lightning.test/v1/getinfo');
+      assert.equal(init.headers['Grpc-Metadata-macaroon'], 'aabb');
+      return Response.json({ alias: 'Existing node' });
+    },
+  });
+  assert.equal((await client.getInfo()).alias, 'Existing node');
 });
 
 const hash = height => height.toString(16).padStart(64, '0');
