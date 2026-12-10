@@ -19,7 +19,7 @@ class FixedDate extends Date {
 }
 
 // Execute real TS modules with isolated env/fetch/clock, without global mutations.
-function load(file, { env = {}, fetchFn, deadlines = [] } = {}) {
+function load(file, { env = {}, fetchFn, deadlines = [], dependencies = {} } = {}) {
   const cache = new Map();
   function moduleAt(path) {
     if (cache.has(path)) return cache.get(path).exports;
@@ -29,7 +29,7 @@ function load(file, { env = {}, fetchFn, deadlines = [] } = {}) {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
     }).outputText;
     new Function('require', 'module', 'exports', 'process', 'fetch', 'Date', 'AbortSignal', code)(
-      name => name.startsWith('.') ? moduleAt(resolve(dirname(path), `${name}.ts`)) : require(name),
+      name => name.startsWith('.') ? moduleAt(resolve(dirname(path), `${name}.ts`)) : dependencies[name] ?? require(name),
       loaded, loaded.exports, { env }, fetchFn ?? (() => { throw new Error('Unexpected fetch'); }), FixedDate,
       { timeout(ms) { deadlines.push(ms); return AbortSignal.timeout(ms); }, any: AbortSignal.any.bind(AbortSignal) },
     );
@@ -37,6 +37,89 @@ function load(file, { env = {}, fetchFn, deadlines = [] } = {}) {
   }
   return moduleAt(resolve(root, file));
 }
+
+const bridgeEnv = {
+  UMBREL_BRIDGE_FUNCTION_ARN: 'test-bridge',
+  UMBREL_BRIDGE_ROLE_ARN: 'test-role',
+  NODE_MEMPOOL_URL: 'https://retired-node.test',
+  LND_REST_URL: 'https://retired-lightning.test',
+  LND_MACAROON_HEX: 'aabb',
+};
+function mockBridge(handle) {
+  return {
+    '@aws-sdk/client-lambda': {
+      LambdaClient: class {
+        constructor(options) { assert.equal(options.maxAttempts, 1); }
+        async send({ input }, { abortSignal }) {
+          assert.equal(input.FunctionName, 'test-bridge');
+          assert.ok(abortSignal instanceof AbortSignal);
+          const { status = 200, data } = await handle(JSON.parse(input.Payload));
+          return { StatusCode: 200, Payload: Buffer.from(JSON.stringify({
+            status, contentType: 'application/json', body: Buffer.from(JSON.stringify(data)).toString('base64'),
+          })) };
+        }
+      },
+      InvokeCommand: class { constructor(input) { this.input = input; } },
+    },
+    '@vercel/oidc-aws-credentials-provider': {
+      awsCredentialsProvider: options => assert.deepEqual(options, { roleArn: 'test-role', audience: 'sts.amazonaws.com' }),
+    },
+  };
+}
+
+test('Umbrel bridge serves Mempool and failures fall back to public, not the old tunnel', async () => {
+  const paths = [];
+  const client = load('lib/node/client.ts', {
+    env: bridgeEnv,
+    dependencies: mockBridge(request => {
+      paths.push(request);
+      if (request.path === '/api/v1/blocks') return { data: [{ timestamp: now / 1000 - 60 }] };
+      return paths.length === 2 ? { data: { count: 123 } } : { status: 502, data: {} };
+    }),
+    fetchFn: async url => {
+      assert.equal(url, 'https://mempool.space/api/mempool');
+      return Response.json({ count: 456 });
+    },
+  });
+  assert.deepEqual(await client.nodeJson('/api/mempool'), { data: { count: 123 }, source: 'node' });
+  assert.deepEqual(await client.nodeJson('/api/mempool'), { data: { count: 456 }, source: 'public' });
+  assert.deepEqual(paths.map(request => request.path), ['/api/v1/blocks', '/api/mempool', '/api/mempool']);
+  assert.ok(paths.every(request => request.service === 'mempool' && request.method === 'GET'));
+});
+
+test('Stale private blocks keep Mempool reads on the public fallback until Umbrel syncs', async () => {
+  const paths = [];
+  const client = load('lib/node/client.ts', {
+    env: bridgeEnv,
+    dependencies: mockBridge(request => {
+      paths.push(request.path);
+      return { data: [{ timestamp: now / 1000 - 24 * 3600 }] };
+    }),
+    fetchFn: async url => {
+      assert.equal(url, 'https://mempool.space/api/blocks/tip/height');
+      return new Response('979602');
+    },
+  });
+  assert.equal((await client.nodeFetch('/api/blocks/tip/height')).source, 'public');
+  assert.deepEqual(paths, ['/api/v1/blocks']);
+});
+
+test('Lightning sends the invoice only through the bridge, never through a fallback', async () => {
+  let calls = 0;
+  const client = load('lib/lightning/client.ts', {
+    env: bridgeEnv,
+    dependencies: mockBridge(request => {
+      calls++;
+      assert.deepEqual(request, {
+        service: 'lightning', path: '/v1/invoices', method: 'POST',
+        body: '{"value":"7","memo":"test"}', macaroon: 'aabb',
+      });
+      return { status: 502, data: { error: 'Umbrel unavailable' } };
+    }),
+  });
+  await assert.rejects(client.createInvoice(7, 'test'), /502/);
+  assert.equal(calls, 1);
+});
 
 const hash = height => height.toString(16).padStart(64, '0');
 const timestamps = [1231006505, 1231092905];

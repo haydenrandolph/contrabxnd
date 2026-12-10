@@ -1,7 +1,9 @@
+import { umbrelBridgeConfigured, umbrelBridgeFetch } from '../node/umbrel-bridge';
+
 /**
  * Lightning (LND REST) client for the Contrabxnd node.
  *
- * Talks to LND's REST API over the Cloudflare Tunnel (e.g. https://lnd.cbx-node.com).
+ * Uses the private Umbrel bridge in production, or a direct endpoint when configured.
  * Auth is a hex-encoded macaroon sent in the `Grpc-Metadata-macaroon` header.
  *
  * SECURITY: the macaroon stored in env MUST be a read + invoice-only macaroon
@@ -13,7 +15,8 @@
  *   xxd -ps -c 1000 cbx.macaroon   # hex for LND_MACAROON_HEX
  *
  * Env:
- *   LND_REST_URL       base URL of the tunneled LND REST API (no trailing path)
+ *   UMBREL_BRIDGE_*    shared production Umbrel transport
+ *   LND_REST_URL       legacy/direct LND REST endpoint (no trailing path)
  *   LND_MACAROON_HEX   hex-encoded read+invoice macaroon
  */
 
@@ -22,23 +25,30 @@ const MACAROON = process.env.LND_MACAROON_HEX;
 const TIMEOUT_MS = 8000;
 
 export function lndConfigured(): boolean {
-  return !!LND_URL && !!MACAROON;
+  return Boolean((umbrelBridgeConfigured() || LND_URL) && MACAROON);
 }
 
 class LndError extends Error {}
 
 async function lndFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  if (!LND_URL || !MACAROON) throw new LndError('Lightning node not configured');
-  const res = await fetch(`${LND_URL}${path}`, {
-    ...init,
-    headers: {
-      'Grpc-Metadata-macaroon': MACAROON,
-      'Content-Type': 'application/json',
-      ...(init?.headers as Record<string, string> | undefined),
-    },
-    cache: 'no-store',
-    signal: AbortSignal.timeout(TIMEOUT_MS),
-  });
+  if (!lndConfigured() || !MACAROON) throw new LndError('Lightning node not configured');
+  const signal = AbortSignal.timeout(TIMEOUT_MS);
+  const res = umbrelBridgeConfigured()
+    ? await umbrelBridgeFetch({
+      service: 'lightning', path, method: init?.method === 'POST' ? 'POST' : 'GET',
+      ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+      macaroon: MACAROON,
+    }, signal)
+    : await fetch(`${LND_URL}${path}`, {
+      ...init,
+      headers: {
+        'Grpc-Metadata-macaroon': MACAROON,
+        'Content-Type': 'application/json',
+        ...(init?.headers as Record<string, string> | undefined),
+      },
+      cache: 'no-store',
+      signal,
+    });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     throw new LndError(`LND ${path} failed: ${res.status} ${body.slice(0, 200)}`);
